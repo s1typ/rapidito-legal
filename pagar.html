@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<!--
+  Página de pago con tarjeta de Rapidito (Card Payment Brick de Mercado Pago).
+  Se sirve junto a la app web (mismo origen): en la web es un iframe dentro de la app y en
+  Android es un WebView. NO llama a ningún servidor nuestro y NO guarda nada: cuando el Brick
+  entrega el token se lo manda a la app y la app llama a la función `pagos`.
+
+  Protocolo (todos los mensajes son objetos con rapidito: '<tipo>'):
+    página -> app : listo | brick_listo | tipo_tarjeta | tarjeta | tarjeta_guardada | error | reto_terminado | reto_cerrado
+    app -> página : iniciar{publicKey, monto, tipo, email?, guardada?} | guardada{card_id, etiqueta, cvv_largo} | nueva
+                    | reto{url} | rechazado | resuelto | reiniciar
+  Tarjeta GUARDADA (la guarda Mercado Pago, no Rapidito): en vez del Brick se muestra solo el campo seguro del código de
+  seguridad (mp.fields 'securityCode') y, al pagar, mp.fields.createCardToken({cardId}) entrega un token nuevo de un solo uso
+  que sale como tarjeta_guardada{token, card_id, device_id}. El número y el código nunca pasan por esta página ni por la app.
+  La llave pública NO está en este archivo: la manda la app (viene de --dart-define MP_PUBLIC_KEY).
+  Web: postMessage al padre (mismo origen) y solo se aceptan mensajes del padre y del mismo origen.
+  Android: canal JavaScript RapiditoPago (a la app) y window.rapiditoDesdeApp(json) (de la app).
+-->
+<html lang="es-MX">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Pagar con tarjeta</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #FFFBF2; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: #2b2118; }
+    #contenido { max-width: 520px; margin: 0 auto; padding: 12px 12px 28px; box-sizing: border-box; }
+    #cargando, #aviso { text-align: center; font-size: 18px; padding: 24px 8px; }
+    #aviso { color: #b3261e; font-weight: 700; }
+    .oculto { display: none !important; }
+    #guardada p { margin: 8px 4px; font-size: 17px; }
+    #guardadaEtiqueta { font-size: 20px !important; font-weight: 800; }
+    #cvv_container { height: 48px; border: 2px solid #8a7a66; border-radius: 10px; background: #fff; padding: 0 10px; box-sizing: border-box; margin: 4px 4px 14px; }
+    #btnPagarGuardada { display: block; width: calc(100% - 8px); margin: 0 4px; min-height: 56px; border: 0; border-radius: 12px; background: #2e7d32; color: #fff; font-size: 20px; font-weight: 800; }
+    #btnPagarGuardada:disabled { opacity: .55; }
+    #reto { position: fixed; inset: 0; background: #FFFBF2; display: flex; flex-direction: column; z-index: 10; }
+    #reto h2 { margin: 0; padding: 14px 16px 6px; font-size: 20px; }
+    #reto p { margin: 0; padding: 0 16px 10px; font-size: 16px; }
+    #reto iframe { flex: 1; width: 100%; border: 0; background: #fff; }
+  </style>
+</head>
+<body>
+  <div id="contenido">
+    <div id="cargando">Preparando el formulario de pago…</div>
+    <div id="aviso" class="oculto" role="alert"></div>
+    <div id="cardPaymentBrick_container"></div>
+    <div id="guardada" class="oculto">
+      <p id="guardadaEtiqueta"></p>
+      <p>Escribe el código de seguridad de tu tarjeta:</p>
+      <div id="cvv_container"></div>
+      <button id="btnPagarGuardada" type="button">Pagar con esta tarjeta</button>
+    </div>
+  </div>
+  <div id="reto" class="oculto">
+    <h2>Confirma con tu banco</h2>
+    <p>Tu banco te va a pedir confirmar este pago. Cuando termines, regresamos solos.</p>
+    <iframe id="retoMarco" title="Confirmación del banco" referrerpolicy="origin"></iframe>
+  </div>
+
+  <script src="https://sdk.mercadopago.com/js/v2"></script>
+  <script>
+  (function () {
+    'use strict';
+    var esAndroid = typeof window.RapiditoPago !== 'undefined';
+    var origenPropio = window.location.origin;
+    var mp = null, bricks = null, controlador = null;
+    var datos = null;           // {publicKey, monto, tipo, email}
+    var resolverEnvio = null;   // para devolverle al Brick si el envío salió bien o mal
+    var montado = false;
+    var guardada = null;        // {card_id, etiqueta, cvv_largo}: si hay, se pide solo el código de seguridad
+    var campoCvv = null;        // campo seguro de Mercado Pago (iframe suyo)
+    var enviandoGuardada = false;
+
+    var $cargando = document.getElementById('cargando');
+    var $aviso = document.getElementById('aviso');
+    var $guardada = document.getElementById('guardada');
+    var $etiqueta = document.getElementById('guardadaEtiqueta');
+    var $btnGuardada = document.getElementById('btnPagarGuardada');
+    var $reto = document.getElementById('reto');
+    var $marco = document.getElementById('retoMarco');
+
+    function enviar(mensaje) {
+      mensaje.rapidito = mensaje.rapidito || 'error';
+      try {
+        if (esAndroid) { window.RapiditoPago.postMessage(JSON.stringify(mensaje)); return; }
+        if (window.parent && window.parent !== window) window.parent.postMessage(mensaje, origenPropio);
+      } catch (e) { /* sin padre: no hay a quién avisar */ }
+    }
+
+    function mostrarAviso(texto) {
+      $aviso.textContent = texto || '';
+      $aviso.classList.toggle('oculto', !texto);
+    }
+
+    // ---------- Tipo de tarjeta mientras se teclea (crédito / débito) ----------
+    var ultimoBin = '';
+    function alCambiarBin(bin) {
+      bin = String(bin || '');
+      if (bin.length < 6) { ultimoBin = ''; enviar({ rapidito: 'tipo_tarjeta', payment_type_id: null }); return; }
+      if (bin === ultimoBin) return;
+      ultimoBin = bin;
+      try {
+        mp.getPaymentMethods({ bin: bin.slice(0, 8) }).then(function (r) {
+          if (bin !== ultimoBin) return;
+          var m = r && r.results && r.results[0];
+          enviar({ rapidito: 'tipo_tarjeta', payment_type_id: m ? m.payment_type_id : null });
+        }).catch(function () { /* el tipo se confirma al enviar */ });
+      } catch (e) { /* idem */ }
+    }
+
+    // ---------- Brick ----------
+    function dejarSoloLoNecesario(formData, adicional) {
+      var pagador = (formData && formData.payer) || {};
+      var ident = pagador.identification;
+      return {
+        rapidito: 'tarjeta',
+        token: formData.token,
+        payment_method_id: formData.payment_method_id,
+        payment_type_id: (adicional && adicional.paymentTypeId) || formData.payment_type_id || null,
+        issuer_id: formData.issuer_id || null,
+        payer: {
+          email: pagador.email || null,
+          identification: ident && ident.number ? { type: ident.type, number: ident.number } : null
+        },
+        device_id: window.MP_DEVICE_SESSION_ID || null
+      };
+    }
+
+    function desmontar() {
+      try { if (controlador) controlador.unmount(); } catch (e) { /* ya estaba desmontado */ }
+      controlador = null;
+      try { if (campoCvv) campoCvv.unmount(); } catch (e) { /* ya estaba desmontado */ }
+      campoCvv = null;
+      enviandoGuardada = false;
+      $btnGuardada.disabled = false;
+      $guardada.classList.add('oculto');
+      montado = false;
+    }
+
+    // ---------- Tarjeta guardada: solo el código de seguridad ----------
+    function guardadaValida(g) {
+      return g && typeof g === 'object' && /^[0-9]{4,30}$/.test(String(g.card_id || '')) && typeof g.etiqueta === 'string' && g.etiqueta.length <= 80;
+    }
+    function ponerGuardada(g) {
+      guardada = guardadaValida(g) ? { card_id: String(g.card_id), etiqueta: g.etiqueta, cvv_largo: Number(g.cvv_largo) === 4 ? 4 : 3 } : null;
+    }
+    function montarGuardada() {
+      montado = true;
+      mostrarAviso('');
+      $cargando.classList.remove('oculto');
+      $etiqueta.textContent = guardada.etiqueta;
+      $guardada.classList.remove('oculto');
+      var avisado = false;
+      function listoCvv() {
+        if (avisado) return;
+        avisado = true;
+        $cargando.classList.add('oculto');
+        enviar({ rapidito: 'brick_listo' });
+      }
+      try {
+        campoCvv = mp.fields.create('securityCode', { placeholder: 'Código de seguridad' });
+        campoCvv.mount('cvv_container');
+        try { campoCvv.on('ready', listoCvv); } catch (e) { /* algunas versiones no traen 'ready' */ }
+        setTimeout(listoCvv, 1500);
+      } catch (e) {
+        montado = false;
+        $cargando.classList.add('oculto');
+        mostrarAviso('No pudimos cargar el campo del código. Revisa tu internet e intenta de nuevo.');
+        enviar({ rapidito: 'error', mensaje: 'brick' });
+      }
+    }
+    $btnGuardada.addEventListener('click', function () {
+      if (!guardada || enviandoGuardada || !mp) return;
+      enviandoGuardada = true;
+      $btnGuardada.disabled = true;
+      mostrarAviso('');
+      var cardId = guardada.card_id;
+      mp.fields.createCardToken({ cardId: cardId }).then(function (t) {
+        if (!t || !t.id) throw new Error('sin token');
+        enviar({ rapidito: 'tarjeta_guardada', token: t.id, card_id: cardId, device_id: window.MP_DEVICE_SESSION_ID || null });
+      }).catch(function () {
+        enviandoGuardada = false;
+        $btnGuardada.disabled = false;
+        mostrarAviso('Revisa el código de seguridad e intenta de nuevo.');
+      });
+    });
+
+    function montar() {
+      if (!datos || montado) return;
+      if (guardada) { montarGuardada(); return; }
+      montado = true;
+      mostrarAviso('');
+      $cargando.classList.remove('oculto');
+      var excluidas = ['prepaid_card'];
+      if (datos.tipo === 'credito') excluidas.push('debit_card');
+      var inicio = { amount: Number(datos.monto) };
+      if (datos.email) inicio.payer = { email: datos.email };
+      bricks.create('cardPayment', 'cardPaymentBrick_container', {
+        initialization: inicio,
+        customization: {
+          paymentMethods: { minInstallments: 1, maxInstallments: 1, types: { excluded: excluidas } },
+          visual: { style: { theme: 'default' } }
+        },
+        callbacks: {
+          onReady: function () { $cargando.classList.add('oculto'); enviar({ rapidito: 'brick_listo' }); },
+          onBinChange: alCambiarBin,
+          onSubmit: function (formData, adicional) {
+            return new Promise(function (resolve, reject) {
+              if (!formData || !formData.token) { reject(); return; }
+              resolverEnvio = { resolve: resolve, reject: reject };
+              enviar(dejarSoloLoNecesario(formData, adicional));
+            });
+          },
+          onError: function (error) {
+            // El Brick avisa de muchos problemas menores (campo vacío, etc.); solo los graves llegan a la app.
+            var tipo = error && error.type;
+            if (tipo === 'critical' || tipo === 'non_critical' && error.cause === 'fields_setup_failed') {
+              $cargando.classList.add('oculto');
+              mostrarAviso('No pudimos cargar el formulario. Cierra e intenta de nuevo.');
+              enviar({ rapidito: 'error', mensaje: 'brick' });
+            }
+          }
+        }
+      }).then(function (c) { controlador = c; }).catch(function () {
+        montado = false;
+        $cargando.classList.add('oculto');
+        mostrarAviso('No pudimos cargar el formulario. Revisa tu internet e intenta de nuevo.');
+        enviar({ rapidito: 'error', mensaje: 'brick' });
+      });
+    }
+
+    function iniciar(d) {
+      if (!d || !d.publicKey || !(Number(d.monto) > 0)) { enviar({ rapidito: 'error', mensaje: 'datos' }); return; }
+      if (typeof window.MercadoPago !== 'function') {
+        mostrarAviso('No pudimos cargar Mercado Pago. Revisa tu internet e intenta de nuevo.');
+        enviar({ rapidito: 'error', mensaje: 'sdk' });
+        return;
+      }
+      ponerGuardada(d.guardada);
+      datos = { publicKey: String(d.publicKey), monto: Number(d.monto), tipo: d.tipo === 'credito' ? 'credito' : 'todos', email: typeof d.email === 'string' ? d.email : '' };
+      if (!mp) { mp = new window.MercadoPago(datos.publicKey, { locale: 'es-MX' }); bricks = mp.bricks(); }
+      montar();
+    }
+
+    // ---------- Reto 3DS ----------
+    function urlDeRetoValida(u) {
+      try {
+        var x = new URL(u);
+        return x.protocol === 'https:' && /(^|\.)mercadopago\.com(\.[a-z]{2})?$|(^|\.)mercadolibre\.com(\.[a-z]{2})?$/.test(x.hostname);
+      } catch (e) { return false; }
+    }
+    function mostrarReto(url) {
+      if (!urlDeRetoValida(url)) { enviar({ rapidito: 'error', mensaje: 'reto_url' }); return; }
+      if (resolverEnvio) { resolverEnvio.resolve(); resolverEnvio = null; }
+      $marco.src = url;
+      $reto.classList.remove('oculto');
+    }
+    function cerrarReto() {
+      $reto.classList.add('oculto');
+      $marco.removeAttribute('src');
+    }
+    // Mercado Pago avisa con {status:'COMPLETE'} desde el marco del banco. Solo se acepta de ESE marco.
+    window.addEventListener('message', function (e) {
+      if ($marco.contentWindow && e.source === $marco.contentWindow) {
+        if (e.data && e.data.status === 'COMPLETE') { cerrarReto(); enviar({ rapidito: 'reto_terminado' }); }
+        return;
+      }
+      if (esAndroid) return; // en Android la app habla por rapidiDesdeApp, no por postMessage
+      // Web: solo el padre (la app) y del mismo origen
+      if (e.origin !== origenPropio || e.source !== window.parent) return;
+      alRecibirDeApp(e.data);
+    });
+
+    function alRecibirDeApp(m) {
+      if (!m || typeof m !== 'object') return;
+      switch (m.rapidito) {
+        case 'iniciar': iniciar(m); break;
+        case 'guardada':
+          // La tarjeta ya quedó guardada: se da por bueno el envío del Brick y se pide solo el código de seguridad
+          if (resolverEnvio) { resolverEnvio.resolve(); resolverEnvio = null; }
+          ponerGuardada(m);
+          cerrarReto(); desmontar(); montar();
+          break;
+        case 'nueva':
+          guardada = null;
+          cerrarReto(); desmontar(); montar();
+          break;
+        case 'reto': mostrarReto(m.url); break;
+        case 'resuelto': if (resolverEnvio) { resolverEnvio.resolve(); resolverEnvio = null; } break;
+        case 'rechazado':
+          // El Brick vuelve a quedar listo para otra tarjeta (token de un solo uso)
+          if (resolverEnvio) { resolverEnvio.reject(); resolverEnvio = null; }
+          cerrarReto(); desmontar(); montar();
+          break;
+        case 'reiniciar': cerrarReto(); desmontar(); montar(); break;
+      }
+    }
+    if (esAndroid) {
+      window.rapiditoDesdeApp = function (texto) {
+        try { alRecibirDeApp(JSON.parse(texto)); } catch (e) { /* mensaje roto: se ignora */ }
+      };
+    }
+    window.addEventListener('pagehide', desmontar);
+
+    // Avisa que ya puede recibir la llave y el monto (la app espera este mensaje)
+    function avisarListo() { enviar({ rapidito: 'listo' }); }
+    if (document.readyState === 'complete') avisarListo(); else window.addEventListener('load', avisarListo);
+  })();
+  </script>
+</body>
+</html>
