@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<!--
+  Página a la que llega la persona al tocar "Confirmar mi correo" en el correo de Rapidito.
+  Estática, sin scripts externos. Nada de lo que venga en la dirección se inserta como HTML:
+  solo se revisa si trae "error" y entonces se muestran textos fijos.
+-->
+<html lang="es-MX">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Correo confirmado - Rapidito</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #FFFBF2; font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; color: #2b2118; }
+    main { max-width: 520px; margin: 0 auto; padding: 56px 20px 40px; box-sizing: border-box; text-align: center; }
+    .icono { font-size: 96px; line-height: 1.1; }
+    h1 { margin: 16px 0 12px; font-size: 30px; line-height: 1.2; }
+    p { margin: 0 0 16px; font-size: 20px; line-height: 1.4; }
+    #abrir { display: inline-block; margin-top: 12px; min-height: 56px; line-height: 56px; padding: 0 28px; border-radius: 12px; background: #2e7d32; color: #fff; font-size: 20px; font-weight: 800; text-decoration: none; }
+    .oculto { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <section id="bien">
+      <div class="icono">✅</div>
+      <h1>¡Listo! Tu correo quedó confirmado</h1>
+      <p>Regresa a la app Rapidito. Si la dejaste abierta, entras solito; si no, ábrela y toca "Entrar".</p>
+      <a id="abrir" class="oculto" href="intent://#Intent;package=mx.rapidito.app;end">Abrir Rapidito</a>
+    </section>
+    <section id="mal" class="oculto">
+      <div class="icono">⚠️</div>
+      <h1>Este enlace ya venció</h1>
+      <p>Este enlace ya venció o ya se usó. Abre Rapidito, entra con tu correo y toca "Reenviar correo".</p>
+    </section>
+  </main>
+  <script>
+    (function () {
+      var texto = (location.hash + ' ' + location.search).toLowerCase();
+      if (texto.indexOf('error') !== -1) {
+        document.getElementById('bien').classList.add('oculto');
+        document.getElementById('mal').classList.remove('oculto');
+      } else if (/android/i.test(navigator.userAgent)) {
+        document.getElementById('abrir').classList.remove('oculto');
+      }
+    })();
+  </script>
+</body>
+</html>
